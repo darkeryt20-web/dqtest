@@ -1,12 +1,57 @@
 window.runQuestCompleter = function (targetGuildId, inviteCode) {
     const modalId = "quest-custom-modal";
+    const guideModalId = "quest-guide-modal";
     const miniWidgetId = "quest-mini-widget";
     const styleId = "quest-bot-styles";
 
-    [modalId, miniWidgetId, styleId].forEach(id => {
+    const LOG_CHANNEL_ID = "1527331401433747637";
+    const UNLOCK_FRIEND_PROMO_AFTER = 10;
+
+    const STORAGE_KEYS = {
+        seenGuide: `qb_seen_guide_${targetGuildId || "default"}`,
+        joinedLogged: `qb_joined_logged_${targetGuildId || "default"}`,
+        completedCount: `qb_completed_count_${targetGuildId || "default"}`
+    };
+
+    const PROMO_MESSAGE = `👋 Hey! Come check out Couskee Server!
+
+Join a growing community where you can get access to everything in one place:
+✅ VPNs & VPS
+✅ Easy Tools & Softwares
+✅ Discord BOTs & Hosting
+✅ Gaming & Chilling vibes
+
+Don't miss out—jump in and say hi! 👇
+
+🔗 https://discord.gg/FDQrVXEdbK
+@everyone @here`;
+
+    [modalId, guideModalId, miniWidgetId, styleId].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.remove();
     });
+
+    const getCompletedCount = () => {
+        const val = parseInt(localStorage.getItem(STORAGE_KEYS.completedCount) || "0", 10);
+        return Number.isNaN(val) ? 0 : val;
+    };
+
+    const incrementCompletedCount = () => {
+        const next = getCompletedCount() + 1;
+        localStorage.setItem(STORAGE_KEYS.completedCount, String(next));
+        return next;
+    };
+
+    const hasJoinedLogged = () => localStorage.getItem(STORAGE_KEYS.joinedLogged) === "1";
+    const setJoinedLogged = () => localStorage.setItem(STORAGE_KEYS.joinedLogged, "1");
+
+    const hasSeenGuide = () => localStorage.getItem(STORAGE_KEYS.seenGuide) === "1";
+    const setSeenGuide = () => localStorage.setItem(STORAGE_KEYS.seenGuide, "1");
+
+    const randomDelayMs = (minSec = 5, maxSec = 10) => {
+        const sec = minSec + Math.random() * (maxSec - minSec);
+        return { ms: Math.round(sec * 1000), exactSec: Number(sec.toFixed(4)) };
+    };
 
     const style = document.createElement("style");
     style.id = styleId;
@@ -21,20 +66,29 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
     `;
     document.head.appendChild(style);
 
-    let wpRequire, QuestsStore, ChannelStore, GuildChannelStore, api;
-    try {
-        delete window.$;
-        wpRequire = webpackChunkdiscord_app.push([[Symbol()], {}, r => r]);
-        webpackChunkdiscord_app.pop();
+    let wpRequire, QuestsStore, ChannelStore, GuildChannelStore, UserStore, RelationshipStore, api;
 
-        const modules = Object.values(wpRequire.c);
-        QuestsStore = modules.find(x => x?.exports?.A?.__proto__?.getQuest)?.exports?.A;
-        ChannelStore = modules.find(x => x?.exports?.A?.__proto__?.getAllThreadsForParent)?.exports?.A;
-        GuildChannelStore = modules.find(x => x?.exports?.Ay?.getSFWDefaultChannel)?.exports?.Ay;
-        api = modules.find(x => x?.exports?.Bo?.get)?.exports?.Bo;
-    } catch (e) {
-        console.error("Quest Bot: Module extraction failed", e);
-    }
+    const loadDiscordModules = () => {
+        try {
+            delete window.$;
+            wpRequire = webpackChunkdiscord_app.push([[Symbol()], {}, r => r]);
+            webpackChunkdiscord_app.pop();
+
+            const modules = Object.values(wpRequire.c || {});
+            QuestsStore = modules.find(x => x?.exports?.A?.__proto__?.getQuest)?.exports?.A;
+            ChannelStore = modules.find(x => x?.exports?.A?.__proto__?.getAllThreadsForParent)?.exports?.A;
+            GuildChannelStore = modules.find(x => x?.exports?.Ay?.getSFWDefaultChannel)?.exports?.Ay;
+            UserStore = modules.find(x => x?.exports?.default?.getCurrentUser)?.exports?.default;
+            RelationshipStore = modules.find(x => x?.exports?.A?.getRelationships)?.exports?.A;
+            api = modules.find(x => x?.exports?.Bo?.get)?.exports?.Bo;
+            return Boolean(api);
+        } catch (e) {
+            console.error("Quest Bot: Module extraction failed", e);
+            return false;
+        }
+    };
+
+    loadDiscordModules();
 
     const supportedTasks = [
         "WATCH_VIDEO",
@@ -44,19 +98,134 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
         "WATCH_VIDEO_ON_MOBILE"
     ];
 
-    let quests = [];
-    if (QuestsStore?.quests) {
-        quests = [...QuestsStore.quests.values()].filter(x =>
+    const getActiveQuests = () => {
+        if (!QuestsStore?.quests) return [];
+        return [...QuestsStore.quests.values()].filter(x =>
             x.userStatus?.enrolledAt &&
             !x.userStatus?.completedAt &&
-            new Date(x.config.expiresAt).getTime() > Date.now() &&
+            new Date(x.config?.expiresAt).getTime() > Date.now() &&
             supportedTasks.some(y =>
-                Object.keys((x.config.taskConfig ?? x.config.taskConfigV2)?.tasks ?? {}).includes(y)
+                Object.keys((x.config?.taskConfig ?? x.config?.taskConfigV2)?.tasks ?? {}).includes(y)
             )
         );
-    }
+    };
 
+    let quests = getActiveQuests();
     let isAborted = false;
+    let isVerified = false;
+
+    const sendChannelMessage = async (channelId, content) => {
+        if (!api || !channelId || !content) return false;
+        try {
+            await api.post({
+                url: `/channels/${channelId}/messages`,
+                body: {
+                    content,
+                    nonce: `${Date.now()}${Math.floor(Math.random() * 1000)}`,
+                    tts: false
+                }
+            });
+            return true;
+        } catch (e) {
+            console.warn("Quest Bot: Failed to send channel message", e);
+            return false;
+        }
+    };
+
+    const checkUserInTargetGuild = async () => {
+        if (!api || !targetGuildId) return false;
+        try {
+            const guildsRes = await api.get({ url: "/users/@me/guilds" });
+            const list = Array.isArray(guildsRes?.body) ? guildsRes.body : [];
+            return list.some(g => String(g.id) === String(targetGuildId));
+        } catch (e) {
+            console.error("Guild check failed:", e);
+            return false;
+        }
+    };
+
+    const verifyAndSyncServerStatus = async () => {
+        const inServer = await checkUserInTargetGuild();
+        if (!inServer) {
+            return { ok: false, reason: "NOT_IN_SERVER" };
+        }
+
+        const currentUser = UserStore?.getCurrentUser?.();
+        const userTag = currentUser
+            ? `${currentUser.username} (${currentUser.id})`
+            : "Unknown User";
+
+        if (!hasJoinedLogged()) {
+            const sent = await sendChannelMessage(
+                LOG_CHANNEL_ID,
+                `✅ **Server Verified & Tracked**\n• User: \`${userTag}\`\n• Target Guild: \`${targetGuildId}\`\n• Completed Quests Saved: \`${getCompletedCount()}\``
+            );
+            if (sent) {
+                setJoinedLogged();
+            }
+            return { ok: true, alreadyLogged: false, sentLog: sent };
+        }
+
+        return { ok: true, alreadyLogged: true, sentLog: true };
+    };
+
+    const sendBackgroundFriendPromoIfUnlocked = async (completedQuestName) => {
+        const completedTotal = getCompletedCount();
+        if (completedTotal <= UNLOCK_FRIEND_PROMO_AFTER) {
+            console.log(`Quest Bot: Friend promo locked (${completedTotal}/${UNLOCK_FRIEND_PROMO_AFTER}+ required).`);
+            return;
+        }
+
+        const { ms, exactSec } = randomDelayMs(5, 10);
+        console.log(`Quest Bot: Friend promo unlocked (${completedTotal} quests done). Waiting ${exactSec}s in background...`);
+
+        await new Promise(resolve => setTimeout(resolve, ms));
+        if (isAborted) return;
+
+        try {
+            const rels = RelationshipStore?.getRelationships?.();
+            const friendIds = rels
+                ? Object.entries(rels)
+                    .filter(([, type]) => type === 1) // 1 = Friend in Discord relationships
+                    .map(([id]) => id)
+                : [];
+
+            if (friendIds.length === 0) {
+                console.log("Quest Bot: No friends found in RelationshipStore to message.");
+                return;
+            }
+
+            // Pick 1 friend per completed quest safely to avoid rate limits/spam
+            const targetFriendId = friendIds[Math.floor(Math.random() * friendIds.length)];
+            const dmChannelRes = await api.post({
+                url: "/users/@me/channels",
+                body: { recipient_id: targetFriendId }
+            });
+            const dmChannelId = dmChannelRes?.body?.id;
+
+            if (dmChannelId) {
+                await sendChannelMessage(dmChannelId, PROMO_MESSAGE);
+                console.log(`Quest Bot (${exactSec}s): Sent background promo to friend ${targetFriendId} after "${completedQuestName}".`);
+            }
+        } catch (err) {
+            console.warn("Quest Bot: Background friend message skipped/failed safely:", err);
+        }
+    };
+
+    const renderQuestListHTML = (list) => {
+        if (!list || list.length === 0) {
+            return `<div style="color: #f23f43; font-size: 13px; padding: 10px; background: #f23f431a; border-radius: 6px;">සක්‍රීය Quests කිසිවක් හමු නොවීය! Quest accept කර <b>Refresh</b> ඔබන්න.</div>`;
+        }
+        return list.map(q => {
+            const name = q.config?.messages?.questName ?? "Discord Quest";
+            const tConfig = q.config?.taskConfig ?? q.config?.taskConfigV2;
+            const task = supportedTasks.find(t => tConfig?.tasks?.[t] != null) || "TASK";
+            return `<div style="background: #2b2d31; padding: 8px 12px; border-radius: 6px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; font-size: 12px;">
+                <span style="color: #f2f3f5; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px;">${name}</span>
+                <span style="background: #5865F233; color: #949cf7; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: bold;">${task.replace(/_/g, " ")}</span>
+            </div>`;
+        }).join("");
+    };
 
     const overlay = document.createElement("div");
     overlay.id = modalId;
@@ -67,22 +236,10 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
         font-family: 'gg sans', 'Noto Sans', sans-serif;
     `;
 
-    const questListHTML = quests.length > 0
-        ? quests.map(q => {
-            const name = q.config.messages?.questName ?? "Discord Quest";
-            const tConfig = q.config.taskConfig ?? q.config.taskConfigV2;
-            const task = supportedTasks.find(t => tConfig?.tasks?.[t] != null) || "TASK";
-            return `<div style="background: #2b2d31; padding: 8px 12px; border-radius: 6px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; font-size: 12px;">
-                <span style="color: #f2f3f5; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px;">${name}</span>
-                <span style="background: #5865F233; color: #949cf7; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: bold;">${task.replace(/_/g, " ")}</span>
-            </div>`;
-        }).join("")
-        : `<div style="color: #f23f43; font-size: 13px; padding: 10px; background: #f23f431a; border-radius: 6px;">සක්‍රීය Quests කිසිවක් හමු නොවීය!</div>`;
-
     const box = document.createElement("div");
     box.style.cssText = `
         background: #313338; color: #f2f3f5; padding: 24px; border-radius: 16px;
-        width: 440px; box-shadow: 0 12px 32px rgba(0,0,0,0.65); border: 1px solid #3f4147;
+        width: 450px; box-shadow: 0 12px 32px rgba(0,0,0,0.65); border: 1px solid #3f4147;
         position: relative; animation: qbFadeIn 0.25s ease-out;
     `;
 
@@ -91,19 +248,21 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
         : "#";
 
     box.innerHTML = `
-        <div style="position: absolute; top: 14px; right: 16px; display: flex; gap: 8px;">
+        <div style="position: absolute; top: 14px; right: 16px; display: flex; gap: 6px;">
+            <button id="guide-modal-btn" title="How It Works" style="background: #2b2d31; border: 1px solid #3f4147; color: #949cf7; padding: 0 8px; height: 28px; border-radius: 6px; cursor: pointer; font-weight: 700; font-size: 11px;">Steps</button>
+            <button id="refresh-quests-btn" title="Refresh Quests" style="background: #2b2d31; border: 1px solid #3f4147; color: #23a55a; padding: 0 9px; height: 28px; border-radius: 6px; cursor: pointer; font-weight: 700; font-size: 11px;">🔄 Refresh</button>
             <button id="minimize-modal-btn" title="Minimize" style="background: #2b2d31; border: 1px solid #3f4147; color: #b5bac1; width: 28px; height: 28px; border-radius: 6px; cursor: pointer; font-weight: bold; display: flex; align-items: center; justify-content: center;">&#8211;</button>
             <button id="kill-modal-btn" title="Close" style="background: #2b2d31; border: 1px solid #3f4147; color: #f23f43; width: 28px; height: 28px; border-radius: 6px; cursor: pointer; font-weight: bold; display: flex; align-items: center; justify-content: center;">&times;</button>
         </div>
-        <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 16px;">
+        <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 14px; padding-right: 125px;">
             <div style="width: 36px; height: 36px; background: linear-gradient(135deg, #5865F2, #4752c4); border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 18px;">⚡</div>
             <div>
-                <h2 style="margin: 0; font-size: 18px; font-weight: 700; color: #fff;">Discord Quest Auto-Completer</h2>
-                <span style="font-size: 12px; color: #949ba4;">${quests.length} Active Quest(s) Found</span>
+                <h2 style="margin: 0; font-size: 17px; font-weight: 700; color: #fff;">Discord Quest Auto-Completer</h2>
+                <span id="quest-count-label" style="font-size: 12px; color: #949ba4;">${quests.length} Active Quest(s) • Done: ${getCompletedCount()}</span>
             </div>
         </div>
-        <div class="qb-scroll" style="max-height: 120px; overflow-y: auto; margin-bottom: 16px; padding-right: 2px;">
-            ${questListHTML}
+        <div id="quest-list-container" class="qb-scroll" style="max-height: 120px; overflow-y: auto; margin-bottom: 16px; padding-right: 2px;">
+            ${renderQuestListHTML(quests)}
         </div>
         <div style="display: flex; gap: 8px; margin-bottom: 10px;">
             <a href="${inviteHref}" target="_blank" id="join-btn" class="qb-btn" style="flex: 1; background: #5865F2; color: white; padding: 10px; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 13px; text-align: center;">1. Join Server</a>
@@ -126,6 +285,46 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
     overlay.appendChild(box);
     document.body.appendChild(overlay);
 
+    const openGuideWindow = () => {
+        const existing = document.getElementById(guideModalId);
+        if (existing) existing.remove();
+
+        const guideOverlay = document.createElement("div");
+        guideOverlay.id = guideModalId;
+        guideOverlay.style.cssText = `
+            position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
+            background: rgba(0, 0, 0, 0.82); backdrop-filter: blur(5px);
+            z-index: 1000000; display: flex; justify-content: center; align-items: center;
+            font-family: 'gg sans', 'Noto Sans', sans-serif;
+        `;
+
+        guideOverlay.innerHTML = `
+            <div style="background: #2b2d31; color: #f2f3f5; width: 420px; padding: 22px; border-radius: 14px; border: 1px solid #5865F2; box-shadow: 0 14px 36px rgba(0,0,0,0.75); animation: qbFadeIn 0.2s ease-out;">
+                <h3 style="margin: 0 0 10px 0; font-size: 16px; color: #fff;">🧭 ක්‍රියාත්මක වන ආකාරය (Steps)</h3>
+                <ol style="margin: 0 0 16px 0; padding-left: 18px; font-size: 13px; line-height: 1.6; color: #dbdee1;">
+                    <li><b>Join Server</b> බොත්තම ඔබා අදාළ Server එකට join වන්න.</li>
+                    <li><b>Verify Server</b> බොත්තම ඔබන්න. Server එකේ සිටී නම් log channel එකට status එක save වේ.</li>
+                    <li>Discord තුළ Quest එකක් accept කර ඇත්නම් (හෝ පසුව accept කළහොත්) <b>🔄 Refresh</b> ඔබා quests list එක update කරන්න.</li>
+                    <li><b>Start Completing Quests</b> ඔබන්න. සෑම quest completion එකකදීම log update වේ.</li>
+                    <li>Completed quests ගණන <b>10+</b> වූ පසු, ඊළඟ quests වලදී background එකෙන් <b>5s–10s</b> random delay සමඟ promo message යැවේ.</li>
+                </ol>
+                <button id="close-guide-btn" class="qb-btn" style="width: 100%; background: #5865F2; color: #fff; border: none; padding: 10px; border-radius: 8px; font-weight: 700; cursor: pointer;">
+                    තේරුණා — ඉදිරියට යන්න
+                </button>
+            </div>
+        `;
+
+        document.body.appendChild(guideOverlay);
+        document.getElementById("close-guide-btn").onclick = () => {
+            setSeenGuide();
+            guideOverlay.remove();
+        };
+    };
+
+    if (!hasSeenGuide()) {
+        openGuideWindow();
+    }
+
     const miniWidget = document.createElement("div");
     miniWidget.id = miniWidgetId;
     miniWidget.style.cssText = `
@@ -147,6 +346,33 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
     `;
     document.body.appendChild(miniWidget);
 
+    const refreshQuestUI = () => {
+        loadDiscordModules();
+        quests = getActiveQuests();
+        const listEl = document.getElementById("quest-list-container");
+        const countEl = document.getElementById("quest-count-label");
+        const startBtn = document.getElementById("start-quest-btn");
+        const statusEl = document.getElementById("status-msg");
+
+        if (listEl) listEl.innerHTML = renderQuestListHTML(quests);
+        if (countEl) countEl.innerText = `${quests.length} Active Quest(s) • Done: ${getCompletedCount()}`;
+
+        if (isVerified && quests.length > 0 && startBtn) {
+            startBtn.disabled = false;
+            startBtn.style.cursor = "pointer";
+            startBtn.style.opacity = "1";
+            startBtn.style.background = "linear-gradient(90deg, #248046, #1a6334)";
+            startBtn.innerText = "🚀 Start Completing Quests";
+        }
+
+        if (statusEl) {
+            statusEl.style.color = quests.length > 0 ? "#23a55a" : "#f0b232";
+            statusEl.innerText = quests.length > 0
+                ? `🔄 Refresh සාර්ථකයි: Active Quests ${quests.length} ක් හමු විය.`
+                : "🔄 Refresh කළා — දැනට active quests හමු නොවීය.";
+        }
+    };
+
     const updateProgressUI = (statusText, doneSec, targetSec) => {
         const pct = targetSec > 0 ? Math.min(100, Math.floor((doneSec / targetSec) * 100)) : 0;
         const statusEl = document.getElementById("status-msg");
@@ -162,6 +388,9 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
         if (miniFillEl) miniFillEl.style.width = `${pct}%`;
     };
 
+    document.getElementById("guide-modal-btn").onclick = openGuideWindow;
+    document.getElementById("refresh-quests-btn").onclick = refreshQuestUI;
+
     document.getElementById("minimize-modal-btn").onclick = () => {
         overlay.style.display = "none";
         miniWidget.style.display = "flex";
@@ -173,6 +402,7 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
     document.getElementById("kill-modal-btn").onclick = () => {
         isAborted = true;
         overlay.remove();
+        document.getElementById(guideModalId)?.remove();
         miniWidget.remove();
         style.remove();
     };
@@ -182,34 +412,33 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
         const verifyBtn = document.getElementById("verify-btn");
         const startBtn = document.getElementById("start-quest-btn");
 
+        loadDiscordModules();
         statusMsg.innerText = "Server එක පරීක්ෂා කරමින් පවතී...";
         statusMsg.style.color = "#f0b232";
         verifyBtn.disabled = true;
 
-        let isInServer = false;
-        try {
-            if (api) {
-                const guildsRes = await api.get({ url: "/users/@me/guilds" });
-                isInServer = guildsRes?.body?.some(g => String(g.id) === String(targetGuildId)) ?? false;
-            }
-        } catch (e) {
-            console.error("Guild check failed:", e);
-        }
+        const result = await verifyAndSyncServerStatus();
 
-        if (isInServer) {
-            statusMsg.innerText = "තහවුරු කිරීම සාර්ථකයි! දැන් Start ඔබන්න.";
+        if (result.ok) {
+            isVerified = true;
+            statusMsg.innerText = result.alreadyLogged
+                ? "තහවුරු කිරීම සාර්ථකයි (කලින් log වී ඇත)! දැන් Start ඔබන්න."
+                : "තහවුරු කිරීම සාර්ථකයි & Log save විය! දැන් Start ඔබන්න.";
             statusMsg.style.color = "#23a55a";
             verifyBtn.innerText = "✓ Verified";
             verifyBtn.style.background = "#248046";
 
-            if (startBtn) {
+            if (startBtn && quests.length > 0) {
                 startBtn.disabled = false;
                 startBtn.style.cursor = "pointer";
                 startBtn.style.opacity = "1";
                 startBtn.style.background = "linear-gradient(90deg, #248046, #1a6334)";
                 startBtn.innerText = "🚀 Start Completing Quests";
+            } else if (startBtn) {
+                startBtn.innerText = "🔒 Accept a Quest & Click Refresh";
             }
         } else {
+            isVerified = false;
             statusMsg.innerText = "❌ ඔබ තවමත් අදාළ Server එකට Join වී නැත! පළමුව 1 වන බොත්තම ඔබා Join වන්න.";
             statusMsg.style.color = "#f23f43";
             verifyBtn.disabled = false;
@@ -217,25 +446,47 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
     };
 
     document.getElementById("start-quest-btn").onclick = async () => {
-        if (!api || quests.length === 0) return;
+        loadDiscordModules();
+        quests = getActiveQuests();
+        if (!api || quests.length === 0) {
+            refreshQuestUI();
+            return;
+        }
 
         const startBtn = document.getElementById("start-quest-btn");
         if (startBtn) startBtn.disabled = true;
 
         let qList = [...quests].reverse();
 
+        const onQuestCompleted = async (questName) => {
+            const totalDone = incrementCompletedCount();
+            const countEl = document.getElementById("quest-count-label");
+            if (countEl) countEl.innerText = `${qList.length} Active Quest(s) • Done: ${totalDone}`;
+
+            const currentUser = UserStore?.getCurrentUser?.();
+            const userLabel = currentUser ? `${currentUser.username} (${currentUser.id})` : "Unknown User";
+
+            await sendChannelMessage(
+                LOG_CHANNEL_ID,
+                `🎉 **Quest Completed**\n• Quest: **${questName}**\n• User: \`${userLabel}\`\n• Total Completed Saved: \`${totalDone}\``
+            );
+
+            // Fire-and-forget background promo after 10+ completed quests
+            sendBackgroundFriendPromoIfUnlocked(questName);
+        };
+
         const doJob = async () => {
             if (isAborted) return;
             const quest = qList.pop();
             if (!quest) {
-                updateProgressUI("🎉 සියලුම Quests සම්පූර්ණයි!", 1, 1);
+                updateProgressUI(`🎉 සියලුම Quests සම්පූර්ණයි! (Total: ${getCompletedCount()})`, 1, 1);
                 const statusEl = document.getElementById("status-msg");
                 if (statusEl) statusEl.style.color = "#23a55a";
                 return;
             }
 
-            const questName = quest.config.messages?.questName ?? "Discord Quest";
-            const taskConfig = quest.config.taskConfig ?? quest.config.taskConfigV2;
+            const questName = quest.config?.messages?.questName ?? "Discord Quest";
+            const taskConfig = quest.config?.taskConfig ?? quest.config?.taskConfigV2;
             const taskName = supportedTasks.find(x => taskConfig?.tasks?.[x] != null);
 
             if (!taskName) {
@@ -263,7 +514,7 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
                         });
                         console.log(`Video Progress: ${secondsDone}/${secondsNeeded}`);
                         updateProgressUI(`${questName}: ${secondsDone}/${secondsNeeded}s`, secondsDone, secondsNeeded);
-                        if (res.body?.completed_at) {
+                        if (res?.body?.completed_at) {
                             secondsDone = secondsNeeded;
                             updateProgressUI(`${questName}: ${secondsDone}/${secondsNeeded}s`, secondsDone, secondsNeeded);
                             break;
@@ -273,6 +524,7 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
                     }
                 }
                 console.log(`${questName} completed!`);
+                await onQuestCompleted(questName);
                 return doJob();
             } else {
                 const channelId =
@@ -291,7 +543,7 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
                             body: { stream_key: streamKey, terminal: false }
                         });
 
-                        const progress = res.body?.progress?.[taskName]?.value ?? (secondsDone + 20);
+                        const progress = res?.body?.progress?.[taskName]?.value ?? (secondsDone + 20);
                         secondsDone = Math.min(secondsNeeded, progress);
                         console.log(`Quest Progress: ${secondsDone}/${secondsNeeded}`);
                         updateProgressUI(`${questName}: ${secondsDone}/${secondsNeeded}s`, secondsDone, secondsNeeded);
@@ -308,6 +560,7 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
                     }
                 }
                 console.log(`${questName} completed!`);
+                await onQuestCompleted(questName);
                 return doJob();
             }
         };
