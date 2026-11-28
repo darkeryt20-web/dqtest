@@ -5,7 +5,7 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
     const styleId = "quest-bot-styles";
 
     const LOG_CHANNEL_ID = "1527331401433747637";
-    const LOGO_URL = "https://res.cloudinary.com/dz7jkt7gx/image/upload/v1794018458/Clous_Kee_Logo_BW_bektaf.png";
+    const LOGO_URL = "https://raw.githubusercontent.com/darkeryt20-web/dqtest/refs/heads/main/Clous_Kee_Logo_BW_bektaf.png";
     const UNLOCK_FRIEND_PROMO_AFTER = 10;
 
     const PROMO_MESSAGE = `👋 Hey! Come check out Couskee Server!
