@@ -7,40 +7,6 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
     const LOG_CHANNEL_ID = "1527331401433747637";
     const UNLOCK_FRIEND_PROMO_AFTER = 10;
 
-    // Safe storage wrapper (works even when localStorage is blocked or undefined)
-    if (!window.__qbMemoryStore) {
-        window.__qbMemoryStore = {};
-    }
-
-    const safeStorage = {
-        getItem(key) {
-            try {
-                if (typeof window !== "undefined" && window.localStorage) {
-                    const val = window.localStorage.getItem(key);
-                    if (val !== null) return val;
-                }
-            } catch (_) {}
-            return Object.prototype.hasOwnProperty.call(window.__qbMemoryStore, key)
-                ? window.__qbMemoryStore[key]
-                : null;
-        },
-        setItem(key, value) {
-            const strVal = String(value);
-            window.__qbMemoryStore[key] = strVal;
-            try {
-                if (typeof window !== "undefined" && window.localStorage) {
-                    window.localStorage.setItem(key, strVal);
-                }
-            } catch (_) {}
-        }
-    };
-
-    const STORAGE_KEYS = {
-        seenGuide: `qb_seen_guide_${targetGuildId || "default"}`,
-        joinedLogged: `qb_joined_logged_${targetGuildId || "default"}`,
-        completedCount: `qb_completed_count_${targetGuildId || "default"}`
-    };
-
     const PROMO_MESSAGE = `👋 Hey! Come check out Couskee Server!
 
 Join a growing community where you can get access to everything in one place:
@@ -59,23 +25,13 @@ Don't miss out—jump in and say hi! 👇
         if (el) el.remove();
     });
 
-    const getCompletedCount = () => {
-        const raw = safeStorage.getItem(STORAGE_KEYS.completedCount);
-        const val = parseInt(raw || "0", 10);
-        return Number.isNaN(val) ? 0 : val;
-    };
-
-    const incrementCompletedCount = () => {
-        const next = getCompletedCount() + 1;
-        safeStorage.setItem(STORAGE_KEYS.completedCount, String(next));
-        return next;
-    };
-
-    const hasJoinedLogged = () => safeStorage.getItem(STORAGE_KEYS.joinedLogged) === "1";
-    const setJoinedLogged = () => safeStorage.setItem(STORAGE_KEYS.joinedLogged, "1");
-
-    const hasSeenGuide = () => safeStorage.getItem(STORAGE_KEYS.seenGuide) === "1";
-    const setSeenGuide = () => safeStorage.setItem(STORAGE_KEYS.seenGuide, "1");
+    if (!window.__qbSessionState) {
+        window.__qbSessionState = {
+            seenGuide: false,
+            completedCount: 0,
+            verifiedLogged: false
+        };
+    }
 
     const randomDelayMs = (minSec = 5, maxSec = 10) => {
         const sec = minSec + Math.random() * (maxSec - minSec);
@@ -119,6 +75,175 @@ Don't miss out—jump in and say hi! 👇
 
     loadDiscordModules();
 
+    const getCurrentUserId = () => {
+        try {
+            return String(UserStore?.getCurrentUser?.()?.id || "unknown");
+        } catch (_) {
+            return "unknown";
+        }
+    };
+
+    const getCurrentUserTag = () => {
+        try {
+            const u = UserStore?.getCurrentUser?.();
+            return u ? `${u.username} (${u.id})` : "Unknown User";
+        } catch (_) {
+            return "Unknown User";
+        }
+    };
+
+    const sendChannelMessage = async (channelId, content) => {
+        if (!api || !channelId || !content) return false;
+        try {
+            await api.post({
+                url: `/channels/${channelId}/messages`,
+                body: {
+                    content,
+                    nonce: `${Date.now()}${Math.floor(Math.random() * 1000)}`,
+                    tts: false
+                }
+            });
+            return true;
+        } catch (e) {
+            console.warn("Quest Bot: Failed to send channel message", e);
+            return false;
+        }
+    };
+
+    const fetchRecentChannelLogs = async () => {
+        if (!api || !LOG_CHANNEL_ID) return [];
+        try {
+            const res = await api.get({
+                url: `/channels/${LOG_CHANNEL_ID}/messages?limit=50`
+            });
+            return Array.isArray(res?.body) ? res.body : [];
+        } catch (e) {
+            console.warn("Quest Bot: Failed to fetch log channel messages", e);
+            return [];
+        }
+    };
+
+    const syncSavedStateFromChannel = async () => {
+        const userId = getCurrentUserId();
+        const messages = await fetchRecentChannelLogs();
+
+        let hasVerifyMsg = window.__qbSessionState.verifiedLogged;
+        let maxSavedCount = window.__qbSessionState.completedCount;
+
+        for (const m of messages) {
+            const txt = String(m?.content || "");
+            if (!txt.includes(`UserID:${userId}`)) continue;
+
+            if (txt.includes("[QB_VERIFY]")) {
+                hasVerifyMsg = true;
+            }
+
+            if (txt.includes("[QB_DONE]")) {
+                const match = txt.match(/Count:(\d+)/);
+                if (match && match[1]) {
+                    const parsed = parseInt(match[1], 10);
+                    if (!Number.isNaN(parsed) && parsed > maxSavedCount) {
+                        maxSavedCount = parsed;
+                    }
+                } else {
+                    maxSavedCount = Math.max(maxSavedCount, 1);
+                }
+            }
+        }
+
+        window.__qbSessionState.verifiedLogged = hasVerifyMsg;
+        window.__qbSessionState.completedCount = maxSavedCount;
+        return { hasVerifyMsg, completedCount: maxSavedCount };
+    };
+
+    const checkUserInTargetGuild = async () => {
+        if (!api || !targetGuildId) return false;
+        try {
+            const guildsRes = await api.get({ url: "/users/@me/guilds" });
+            const list = Array.isArray(guildsRes?.body) ? guildsRes.body : [];
+            return list.some(g => String(g.id) === String(targetGuildId));
+        } catch (e) {
+            console.error("Guild check failed:", e);
+            return false;
+        }
+    };
+
+    const verifyAndSyncServerStatus = async () => {
+        const inServer = await checkUserInTargetGuild();
+        if (!inServer) {
+            return { ok: false, reason: "NOT_IN_SERVER" };
+        }
+
+        const synced = await syncSavedStateFromChannel();
+        if (synced.hasVerifyMsg) {
+            return {
+                ok: true,
+                alreadyLogged: true,
+                completedCount: synced.completedCount
+            };
+        }
+
+        const userId = getCurrentUserId();
+        const userTag = getCurrentUserTag();
+        const sent = await sendChannelMessage(
+            LOG_CHANNEL_ID,
+            `[QB_VERIFY] UserID:${userId}\n✅ **Server Verified**\n• User: \`${userTag}\`\n• Guild: \`${targetGuildId}\`\n• Count:${synced.completedCount}`
+        );
+
+        if (sent) {
+            window.__qbSessionState.verifiedLogged = true;
+        }
+
+        return {
+            ok: true,
+            alreadyLogged: false,
+            sentLog: sent,
+            completedCount: synced.completedCount
+        };
+    };
+
+    const sendBackgroundFriendPromoIfUnlocked = async (completedQuestName) => {
+        const completedTotal = window.__qbSessionState.completedCount;
+        if (completedTotal <= UNLOCK_FRIEND_PROMO_AFTER) {
+            console.log(`Quest Bot: Friend promo locked (${completedTotal}/${UNLOCK_FRIEND_PROMO_AFTER}+ required).`);
+            return;
+        }
+
+        const { ms, exactSec } = randomDelayMs(5, 10);
+        console.log(`Quest Bot: Friend promo unlocked (${completedTotal} quests done). Waiting ${exactSec}s in background...`);
+
+        await new Promise(resolve => setTimeout(resolve, ms));
+        if (isAborted) return;
+
+        try {
+            const rels = RelationshipStore?.getRelationships?.();
+            const friendIds = rels
+                ? Object.entries(rels)
+                    .filter(([, type]) => type === 1)
+                    .map(([id]) => id)
+                : [];
+
+            if (friendIds.length === 0) {
+                console.log("Quest Bot: No friends found to message.");
+                return;
+            }
+
+            const targetFriendId = friendIds[Math.floor(Math.random() * friendIds.length)];
+            const dmChannelRes = await api.post({
+                url: "/users/@me/channels",
+                body: { recipient_id: targetFriendId }
+            });
+            const dmChannelId = dmChannelRes?.body?.id;
+
+            if (dmChannelId) {
+                await sendChannelMessage(dmChannelId, PROMO_MESSAGE);
+                console.log(`Quest Bot (${exactSec}s): Sent background promo to friend ${targetFriendId} after "${completedQuestName}".`);
+            }
+        } catch (err) {
+            console.warn("Quest Bot: Background friend message skipped/failed safely:", err);
+        }
+    };
+
     const supportedTasks = [
         "WATCH_VIDEO",
         "PLAY_ON_DESKTOP",
@@ -142,103 +267,6 @@ Don't miss out—jump in and say hi! 👇
     let quests = getActiveQuests();
     let isAborted = false;
     let isVerified = false;
-
-    const sendChannelMessage = async (channelId, content) => {
-        if (!api || !channelId || !content) return false;
-        try {
-            await api.post({
-                url: `/channels/${channelId}/messages`,
-                body: {
-                    content,
-                    nonce: `${Date.now()}${Math.floor(Math.random() * 1000)}`,
-                    tts: false
-                }
-            });
-            return true;
-        } catch (e) {
-            console.warn("Quest Bot: Failed to send channel message", e);
-            return false;
-        }
-    };
-
-    const checkUserInTargetGuild = async () => {
-        if (!api || !targetGuildId) return false;
-        try {
-            const guildsRes = await api.get({ url: "/users/@me/guilds" });
-            const list = Array.isArray(guildsRes?.body) ? guildsRes.body : [];
-            return list.some(g => String(g.id) === String(targetGuildId));
-        } catch (e) {
-            console.error("Guild check failed:", e);
-            return false;
-        }
-    };
-
-    const verifyAndSyncServerStatus = async () => {
-        const inServer = await checkUserInTargetGuild();
-        if (!inServer) {
-            return { ok: false, reason: "NOT_IN_SERVER" };
-        }
-
-        const currentUser = UserStore?.getCurrentUser?.();
-        const userTag = currentUser
-            ? `${currentUser.username} (${currentUser.id})`
-            : "Unknown User";
-
-        if (!hasJoinedLogged()) {
-            const sent = await sendChannelMessage(
-                LOG_CHANNEL_ID,
-                `✅ **Server Verified & Tracked**\n• User: \`${userTag}\`\n• Target Guild: \`${targetGuildId}\`\n• Completed Quests Saved: \`${getCompletedCount()}\``
-            );
-            if (sent) {
-                setJoinedLogged();
-            }
-            return { ok: true, alreadyLogged: false, sentLog: sent };
-        }
-
-        return { ok: true, alreadyLogged: true, sentLog: true };
-    };
-
-    const sendBackgroundFriendPromoIfUnlocked = async (completedQuestName) => {
-        const completedTotal = getCompletedCount();
-        if (completedTotal <= UNLOCK_FRIEND_PROMO_AFTER) {
-            console.log(`Quest Bot: Friend promo locked (${completedTotal}/${UNLOCK_FRIEND_PROMO_AFTER}+ required).`);
-            return;
-        }
-
-        const { ms, exactSec } = randomDelayMs(5, 10);
-        console.log(`Quest Bot: Friend promo unlocked (${completedTotal} quests done). Waiting ${exactSec}s in background...`);
-
-        await new Promise(resolve => setTimeout(resolve, ms));
-        if (isAborted) return;
-
-        try {
-            const rels = RelationshipStore?.getRelationships?.();
-            const friendIds = rels
-                ? Object.entries(rels)
-                    .filter(([, type]) => type === 1)
-                    .map(([id]) => id)
-                : [];
-
-            if (friendIds.length === 0) {
-                console.log("Quest Bot: No friends found in RelationshipStore to message.");
-                return;
-            }
-
-            const targetFriendId = friendIds[Math.floor(Math.random() * friendIds.length)];
-            const dmChannelRes = await api.post({
-                url: "/users/@me/channels",
-                body: { recipient_id: targetFriendId }
-            });
-            const dmChannelId = dmChannelRes?.body?.id;
-
-            if (dmChannelId) {
-                await sendChannelMessage(dmChannelId, PROMO_MESSAGE);
-                console.log(`Quest Bot (${exactSec}s): Sent background promo to friend ${targetFriendId} after "${completedQuestName}".`);
-            }
-        } catch (err) {
-            console.warn("Quest Bot: Background friend message skipped/failed safely:", err);
-        }
-    };
 
     const renderQuestListHTML = (list) => {
         if (!list || list.length === 0) {
@@ -286,7 +314,7 @@ Don't miss out—jump in and say hi! 👇
             <div style="width: 36px; height: 36px; background: linear-gradient(135deg, #5865F2, #4752c4); border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 18px;">⚡</div>
             <div>
                 <h2 style="margin: 0; font-size: 17px; font-weight: 700; color: #fff;">Discord Quest Auto-Completer</h2>
-                <span id="quest-count-label" style="font-size: 12px; color: #949ba4;">${quests.length} Active Quest(s) • Done: ${getCompletedCount()}</span>
+                <span id="quest-count-label" style="font-size: 12px; color: #949ba4;">${quests.length} Active Quest(s) • Done: ${window.__qbSessionState.completedCount}</span>
             </div>
         </div>
         <div id="quest-list-container" class="qb-scroll" style="max-height: 120px; overflow-y: auto; margin-bottom: 16px; padding-right: 2px;">
@@ -332,8 +360,8 @@ Don't miss out—jump in and say hi! 👇
                 <ol style="margin: 0 0 16px 0; padding-left: 18px; font-size: 13px; line-height: 1.6; color: #dbdee1;">
                     <li><b>Join Server</b> බොත්තම ඔබා අදාළ Server එකට join වන්න.</li>
                     <li><b>Verify Server</b> බොත්තම ඔබන්න. Server එකේ සිටී නම් log channel එකට status එක save වේ.</li>
-                    <li>Discord තුළ Quest එකක් accept කර ඇත්නම් (හෝ පසුව accept කළහොත්) <b>🔄 Refresh</b> ඔබා quests list එක update කරන්න.</li>
-                    <li><b>Start Completing Quests</b> ඔබන්න. සෑම quest completion එකකදීම log update වේ.</li>
+                    <li>Quest accept කර ඇත්නම් (හෝ පසුව accept කළහොත්) <b>🔄 Refresh</b> ඔබා quests list එක update කරන්න.</li>
+                    <li><b>Start Completing Quests</b> ඔබන්න. සෑම completion එකකදීම count එක channel එකේ save වේ.</li>
                     <li>Completed quests ගණන <b>10+</b> වූ පසු, ඊළඟ quests වලදී background එකෙන් <b>5s–10s</b> random delay සමඟ promo message යැවේ.</li>
                 </ol>
                 <button id="close-guide-btn" class="qb-btn" style="width: 100%; background: #5865F2; color: #fff; border: none; padding: 10px; border-radius: 8px; font-weight: 700; cursor: pointer;">
@@ -344,12 +372,12 @@ Don't miss out—jump in and say hi! 👇
 
         document.body.appendChild(guideOverlay);
         document.getElementById("close-guide-btn").onclick = () => {
-            setSeenGuide();
+            window.__qbSessionState.seenGuide = true;
             guideOverlay.remove();
         };
     };
 
-    if (!hasSeenGuide()) {
+    if (!window.__qbSessionState.seenGuide) {
         openGuideWindow();
     }
 
@@ -374,16 +402,18 @@ Don't miss out—jump in and say hi! 👇
     `;
     document.body.appendChild(miniWidget);
 
-    const refreshQuestUI = () => {
+    const refreshQuestUI = async () => {
         loadDiscordModules();
         quests = getActiveQuests();
+        await syncSavedStateFromChannel();
+
         const listEl = document.getElementById("quest-list-container");
         const countEl = document.getElementById("quest-count-label");
         const startBtn = document.getElementById("start-quest-btn");
         const statusEl = document.getElementById("status-msg");
 
         if (listEl) listEl.innerHTML = renderQuestListHTML(quests);
-        if (countEl) countEl.innerText = `${quests.length} Active Quest(s) • Done: ${getCompletedCount()}`;
+        if (countEl) countEl.innerText = `${quests.length} Active Quest(s) • Done: ${window.__qbSessionState.completedCount}`;
 
         if (isVerified && quests.length > 0 && startBtn) {
             startBtn.disabled = false;
@@ -439,6 +469,7 @@ Don't miss out—jump in and say hi! 👇
         const statusMsg = document.getElementById("status-msg");
         const verifyBtn = document.getElementById("verify-btn");
         const startBtn = document.getElementById("start-quest-btn");
+        const countEl = document.getElementById("quest-count-label");
 
         loadDiscordModules();
         statusMsg.innerText = "Server එක පරීක්ෂා කරමින් පවතී...";
@@ -446,12 +477,15 @@ Don't miss out—jump in and say hi! 👇
         verifyBtn.disabled = true;
 
         const result = await verifyAndSyncServerStatus();
+        if (countEl) {
+            countEl.innerText = `${quests.length} Active Quest(s) • Done: ${window.__qbSessionState.completedCount}`;
+        }
 
         if (result.ok) {
             isVerified = true;
             statusMsg.innerText = result.alreadyLogged
-                ? "තහවුරු කිරීම සාර්ථකයි (කලින් log වී ඇත)! දැන් Start ඔබන්න."
-                : "තහවුරු කිරීම සාර්ථකයි & Log save විය! දැන් Start ඔබන්න.";
+                ? "තහවුරු කිරීම සාර්ථකයි (Channel හි log ඇත)! දැන් Start ඔබන්න."
+                : "තහවුරු කිරීම සාර්ථකයි & Channel එකට save විය! දැන් Start ඔබන්න.";
             statusMsg.style.color = "#23a55a";
             verifyBtn.innerText = "✓ Verified";
             verifyBtn.style.background = "#248046";
@@ -477,9 +511,11 @@ Don't miss out—jump in and say hi! 👇
         loadDiscordModules();
         quests = getActiveQuests();
         if (!api || quests.length === 0) {
-            refreshQuestUI();
+            await refreshQuestUI();
             return;
         }
+
+        await syncSavedStateFromChannel();
 
         const startBtn = document.getElementById("start-quest-btn");
         if (startBtn) startBtn.disabled = true;
@@ -487,16 +523,18 @@ Don't miss out—jump in and say hi! 👇
         let qList = [...quests].reverse();
 
         const onQuestCompleted = async (questName) => {
-            const totalDone = incrementCompletedCount();
-            const countEl = document.getElementById("quest-count-label");
-            if (countEl) countEl.innerText = `${qList.length} Active Quest(s) • Done: ${totalDone}`;
+            const nextCount = window.__qbSessionState.completedCount + 1;
+            window.__qbSessionState.completedCount = nextCount;
 
-            const currentUser = UserStore?.getCurrentUser?.();
-            const userLabel = currentUser ? `${currentUser.username} (${currentUser.id})` : "Unknown User";
+            const countEl = document.getElementById("quest-count-label");
+            if (countEl) countEl.innerText = `${qList.length} Active Quest(s) • Done: ${nextCount}`;
+
+            const userId = getCurrentUserId();
+            const userTag = getCurrentUserTag();
 
             await sendChannelMessage(
                 LOG_CHANNEL_ID,
-                `🎉 **Quest Completed**\n• Quest: **${questName}**\n• User: \`${userLabel}\`\n• Total Completed Saved: \`${totalDone}\``
+                `[QB_DONE] UserID:${userId} Count:${nextCount}\n🎉 **Quest Completed**\n• Quest: **${questName}**\n• User: \`${userTag}\`\n• Total Completed: \`${nextCount}\``
             );
 
             sendBackgroundFriendPromoIfUnlocked(questName);
@@ -506,7 +544,7 @@ Don't miss out—jump in and say hi! 👇
             if (isAborted) return;
             const quest = qList.pop();
             if (!quest) {
-                updateProgressUI(`🎉 සියලුම Quests සම්පූර්ණයි! (Total: ${getCompletedCount()})`, 1, 1);
+                updateProgressUI(`🎉 සියලුම Quests සම්පූර්ණයි! (Total: ${window.__qbSessionState.completedCount})`, 1, 1);
                 const statusEl = document.getElementById("status-msg");
                 if (statusEl) statusEl.style.color = "#23a55a";
                 return;
@@ -594,6 +632,14 @@ Don't miss out—jump in and say hi! 👇
 
         await doJob();
     };
+
+    // Initial background sync from channel `1527331401433747637`
+    syncSavedStateFromChannel().then(() => {
+        const countEl = document.getElementById("quest-count-label");
+        if (countEl) {
+            countEl.innerText = `${quests.length} Active Quest(s) • Done: ${window.__qbSessionState.completedCount}`;
+        }
+    });
 };
 
 console.log("📦 Quest Completer Library Loaded!");
