@@ -7,6 +7,34 @@ window.runQuestCompleter = function (targetGuildId, inviteCode) {
     const LOG_CHANNEL_ID = "1527331401433747637";
     const UNLOCK_FRIEND_PROMO_AFTER = 10;
 
+    // Safe storage wrapper (works even when localStorage is blocked or undefined)
+    if (!window.__qbMemoryStore) {
+        window.__qbMemoryStore = {};
+    }
+
+    const safeStorage = {
+        getItem(key) {
+            try {
+                if (typeof window !== "undefined" && window.localStorage) {
+                    const val = window.localStorage.getItem(key);
+                    if (val !== null) return val;
+                }
+            } catch (_) {}
+            return Object.prototype.hasOwnProperty.call(window.__qbMemoryStore, key)
+                ? window.__qbMemoryStore[key]
+                : null;
+        },
+        setItem(key, value) {
+            const strVal = String(value);
+            window.__qbMemoryStore[key] = strVal;
+            try {
+                if (typeof window !== "undefined" && window.localStorage) {
+                    window.localStorage.setItem(key, strVal);
+                }
+            } catch (_) {}
+        }
+    };
+
     const STORAGE_KEYS = {
         seenGuide: `qb_seen_guide_${targetGuildId || "default"}`,
         joinedLogged: `qb_joined_logged_${targetGuildId || "default"}`,
@@ -32,21 +60,22 @@ Don't miss out—jump in and say hi! 👇
     });
 
     const getCompletedCount = () => {
-        const val = parseInt(localStorage.getItem(STORAGE_KEYS.completedCount) || "0", 10);
+        const raw = safeStorage.getItem(STORAGE_KEYS.completedCount);
+        const val = parseInt(raw || "0", 10);
         return Number.isNaN(val) ? 0 : val;
     };
 
     const incrementCompletedCount = () => {
         const next = getCompletedCount() + 1;
-        localStorage.setItem(STORAGE_KEYS.completedCount, String(next));
+        safeStorage.setItem(STORAGE_KEYS.completedCount, String(next));
         return next;
     };
 
-    const hasJoinedLogged = () => localStorage.getItem(STORAGE_KEYS.joinedLogged) === "1";
-    const setJoinedLogged = () => localStorage.setItem(STORAGE_KEYS.joinedLogged, "1");
+    const hasJoinedLogged = () => safeStorage.getItem(STORAGE_KEYS.joinedLogged) === "1";
+    const setJoinedLogged = () => safeStorage.setItem(STORAGE_KEYS.joinedLogged, "1");
 
-    const hasSeenGuide = () => localStorage.getItem(STORAGE_KEYS.seenGuide) === "1";
-    const setSeenGuide = () => localStorage.setItem(STORAGE_KEYS.seenGuide, "1");
+    const hasSeenGuide = () => safeStorage.getItem(STORAGE_KEYS.seenGuide) === "1";
+    const setSeenGuide = () => safeStorage.setItem(STORAGE_KEYS.seenGuide, "1");
 
     const randomDelayMs = (minSec = 5, maxSec = 10) => {
         const sec = minSec + Math.random() * (maxSec - minSec);
@@ -186,7 +215,7 @@ Don't miss out—jump in and say hi! 👇
             const rels = RelationshipStore?.getRelationships?.();
             const friendIds = rels
                 ? Object.entries(rels)
-                    .filter(([, type]) => type === 1) // 1 = Friend in Discord relationships
+                    .filter(([, type]) => type === 1)
                     .map(([id]) => id)
                 : [];
 
@@ -195,7 +224,6 @@ Don't miss out—jump in and say hi! 👇
                 return;
             }
 
-            // Pick 1 friend per completed quest safely to avoid rate limits/spam
             const targetFriendId = friendIds[Math.floor(Math.random() * friendIds.length)];
             const dmChannelRes = await api.post({
                 url: "/users/@me/channels",
@@ -471,7 +499,6 @@ Don't miss out—jump in and say hi! 👇
                 `🎉 **Quest Completed**\n• Quest: **${questName}**\n• User: \`${userLabel}\`\n• Total Completed Saved: \`${totalDone}\``
             );
 
-            // Fire-and-forget background promo after 10+ completed quests
             sendBackgroundFriendPromoIfUnlocked(questName);
         };
 
